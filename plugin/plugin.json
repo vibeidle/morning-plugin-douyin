@@ -1,0 +1,206 @@
+{
+  "name": "douyin",
+  "version": "0.0.1",
+  "engines": {
+    "morning": ">=0.0.4"
+  },
+  "title": "Douyin",
+  "titles": {
+    "en": "Douyin",
+    "zh-Hans": "抖音"
+  },
+  "description": "Connect and manage your Douyin accounts in morning, including local engine setup, message sync, and storage cleanup.",
+  "descriptions": {
+    "en": "Connect and manage your Douyin accounts in morning, including local engine setup, message sync, and storage cleanup.",
+    "zh-Hans": "在 morning 中接入并管理你的抖音账号，支持本地引擎、消息同步与存储清理。"
+  },
+  "icon": {
+    "viewBox": "0 0 24 24",
+    "mode": "fill",
+    "path": "M19.59 6.69a4.83 4.83 0 0 1-3.77-4.25V2h-3.45v13.67a2.89 2.89 0 0 1-2.88 2.5 2.89 2.89 0 0 1-2.89-2.89 2.89 2.89 0 0 1 2.89-2.89c.28 0 .54.04.79.1V9.01a6.27 6.27 0 0 0-.79-.05 6.34 6.34 0 0 0-6.34 6.34 6.34 6.34 0 0 0 6.34 6.34 6.34 6.34 0 0 0 6.33-6.34V8.69a8.18 8.18 0 0 0 4.78 1.52V6.76a4.85 4.85 0 0 1-1.01-.07Z"
+  },
+  "author": "vibeidle",
+  "homepage": "https://github.com/vibeidle/morning-plugin-douyin",
+  "repository": "https://github.com/vibeidle/morning-plugin-douyin",
+  "license": "AGPL-3.0-or-later",
+  "keywords": ["douyin", "channel", "im"],
+  "visibility": "admin",
+  "permissions": ["exec"],
+  "docs": ["README.md"],
+  "ui": {
+    "pages": [
+      {
+        "id": "main",
+        "entry": "view/index.html",
+        "assets": ["view/app.js", "view/style.css"],
+        "title": "Douyin",
+        "titles": {
+          "en": "Douyin",
+          "zh-Hans": "抖音"
+        },
+        "icon": {
+          "viewBox": "0 0 24 24",
+          "mode": "fill",
+          "path": "M19.59 6.69a4.83 4.83 0 0 1-3.77-4.25V2h-3.45v13.67a2.89 2.89 0 0 1-2.88 2.5 2.89 2.89 0 0 1-2.89-2.89 2.89 2.89 0 0 1 2.89-2.89c.28 0 .54.04.79.1V9.01a6.27 6.27 0 0 0-.79-.05 6.34 6.34 0 0 0-6.34 6.34 6.34 6.34 0 0 0 6.34 6.34 6.34 6.34 0 0 0 6.33-6.34V8.69a8.18 8.18 0 0 0 4.78 1.52V6.76a4.85 4.85 0 0 1-1.01-.07Z"
+        },
+        "keepAlive": true
+      }
+    ],
+    "server": {
+      "entry": "functions/server.js",
+      "handlers": {
+        "status": {
+          "description": "Read douyin-engine installation state, managed daemon status, and connected accounts summary.",
+          "inputSchema": {
+            "type": "object",
+            "additionalProperties": false
+          },
+          "outputSchema": {
+            "type": "object",
+            "properties": {
+              "installed": { "type": "boolean" },
+              "ok": { "type": "boolean" }
+            },
+            "additionalProperties": true
+          },
+          "readOnly": false
+        },
+        "daemon-control": {
+          "description": "Start, stop, or restart the douyin-engine daemon via morning managed services.",
+          "inputSchema": {
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+              "action": { "enum": ["start", "stop", "restart"] }
+            },
+            "additionalProperties": false
+          },
+          "outputSchema": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "readOnly": false
+        },
+        "engine-install": {
+          "description": "Download, verify SHA-256, and install the douyin-engine binary from the engine-latest release manifest.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "checkOnly": { "type": "boolean" },
+              "channel": { "type": "string", "minLength": 1 }
+            },
+            "additionalProperties": false
+          },
+          "outputSchema": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "readOnly": false
+        },
+        "engine-update": {
+          "description": "Check for or apply douyin-engine updates and automatically restart the managed daemon if running.",
+          "inputSchema": {
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+              "action": { "enum": ["check", "apply"] },
+              "channel": { "type": "string", "minLength": 1 }
+            },
+            "additionalProperties": false
+          },
+          "outputSchema": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "readOnly": false
+        },
+        "account-add": {
+          "description": "Add a Douyin account by passing login credentials over redacted stdin and auto-start the daemon if needed.",
+          "inputSchema": {
+            "type": "object",
+            "required": ["raw"],
+            "properties": {
+              "raw": { "type": "string", "minLength": 1 },
+              "label": { "type": "string" }
+            },
+            "additionalProperties": false
+          },
+          "outputSchema": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "readOnly": false,
+          "redactInput": true
+        },
+        "account-update": {
+          "description": "Update a Douyin account remark label or refresh its login credentials over redacted stdin.",
+          "inputSchema": {
+            "type": "object",
+            "required": ["accountId"],
+            "properties": {
+              "accountId": { "type": "string", "minLength": 1 },
+              "label": { "type": "string" },
+              "raw": { "type": "string" }
+            },
+            "additionalProperties": false
+          },
+          "outputSchema": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "readOnly": false,
+          "redactInput": true
+        },
+        "account-control": {
+          "description": "Start, stop, restart, sync, clear login credentials, or remove a Douyin account.",
+          "inputSchema": {
+            "type": "object",
+            "required": ["accountId", "action"],
+            "properties": {
+              "accountId": { "type": "string", "minLength": 1 },
+              "action": { "enum": ["start", "stop", "restart", "sync", "clear-auth", "remove"] },
+              "purge": { "type": "boolean" }
+            },
+            "additionalProperties": false
+          },
+          "outputSchema": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "readOnly": false
+        },
+        "storage-stats": {
+          "description": "Query local database and media cache disk usage statistics across Douyin accounts.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "accountId": { "type": "string" }
+            },
+            "additionalProperties": false
+          },
+          "outputSchema": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "readOnly": false
+        },
+        "storage-clean": {
+          "description": "Clean local media cache files for all accounts or a single Douyin account.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "target": { "enum": ["media"] },
+              "accountId": { "type": "string" }
+            },
+            "additionalProperties": false
+          },
+          "outputSchema": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "readOnly": false
+        }
+      }
+    }
+  }
+}

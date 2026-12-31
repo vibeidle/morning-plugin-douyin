@@ -1,0 +1,14 @@
+.local/
+.env.local
+.DS_Store
+bin/
+dist/
+go.work
+go.work.sum
+*.db
+*.db-shm
+*.db-wal
+*.test
+*.out
+__pycache__/
+*.pyc

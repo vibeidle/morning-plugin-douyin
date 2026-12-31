@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    name: Go (vet, gofmt, cross-build, race tests)
+    runs-on: ubuntu-latest
+    env:
+      GOWORK: off
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Check gofmt
+        run: |
+          UNFORMATTED="$(gofmt -l .)"
+          if [ -n "${UNFORMATTED}" ]; then
+            echo "Files not formatted with gofmt:" >&2
+            echo "${UNFORMATTED}" >&2
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Cross-compile pure-Go binary for release targets
+        run: |
+          set -euo pipefail
+          for target in darwin/arm64 linux/amd64 linux/arm64 windows/amd64; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            echo "Building ${GOOS}/${GOARCH}..."
+            CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" go build -o /dev/null ./cmd/douyin-engine
+          done
+
+      - name: Run Go race tests
+        run: go test -race -count=1 ./...
+
+  plugin:
+    name: morning Admin Plugin (tests & deterministic pack)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Run Admin Plugin tests
+        working-directory: plugin
+        run: node --test functions/plugin.test.mjs view/app.test.mjs
+
+      - name: Run release script unit tests
+        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
+
+      - name: Verify shell script syntax
+        run: |
+          bash -n scripts/install.sh
+          bash -n scripts/build-local.sh
+
+      - name: Verify deterministic plugin packaging
+        run: |
+          set -euo pipefail
+          OUT1="$(python3 scripts/update-manifest.py pack-plugin --plugin-dir plugin --out /tmp/morning-plugin-douyin-1.tar.gz)"
+          OUT2="$(python3 scripts/update-manifest.py pack-plugin --plugin-dir plugin --out /tmp/morning-plugin-douyin-2.tar.gz)"
+          echo "${OUT1}"
+          cmp -s /tmp/morning-plugin-douyin-1.tar.gz /tmp/morning-plugin-douyin-2.tar.gz
+          if tar -tzf /tmp/morning-plugin-douyin-1.tar.gz | grep -E '\.test\.(m)?js$'; then
+            echo "error: test files leaked into packed plugin archive" >&2
+            exit 1
+          fi

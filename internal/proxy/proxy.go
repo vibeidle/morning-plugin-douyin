@@ -1,0 +1,539 @@
+package proxy
+
+import (
+	"context"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/net/http/httpproxy"
+)
+
+// Endpoint describes a resolved HTTP(S) or SOCKS5 proxy endpoint.
+type Endpoint struct {
+	Scheme   string // "http", "https", or "socks5"
+	Host     string
+	Port     int
+	Username string
+	Password string
+}
+
+// Address returns host:port.
+func (e *Endpoint) Address() string {
+	if e == nil || e.Host == "" || e.Port <= 0 {
+		return ""
+	}
+	return net.JoinHostPort(e.Host, strconv.Itoa(e.Port))
+}
+
+// SafeLabel returns a credential-free scheme://host:port label suitable for UI/logs.
+func (e *Endpoint) SafeLabel() string {
+	if e == nil || e.Host == "" || e.Port <= 0 {
+		return ""
+	}
+	return e.Scheme + "://" + e.Address()
+}
+
+// String redacts credentials so %v / %s never leak proxy usernames or passwords.
+func (e *Endpoint) String() string {
+	if e == nil {
+		return "direct"
+	}
+	return e.SafeLabel()
+}
+
+// URL builds a *url.URL including optional credentials for net/http transport usage.
+func (e *Endpoint) URL() *url.URL {
+	if e == nil || e.Host == "" || e.Port <= 0 {
+		return nil
+	}
+	u := &url.URL{
+		Scheme: e.Scheme,
+		Host:   e.Address(),
+	}
+	if e.Username != "" || e.Password != "" {
+		u.User = url.UserPassword(e.Username, e.Password)
+	}
+	return u
+}
+
+// SystemProxy holds the effective proxy endpoints resolved from environment variables and OS settings.
+type SystemProxy struct {
+	HTTP    *Endpoint
+	SOCKS5  *Endpoint
+	NoProxy string
+}
+
+// EffectiveSummary returns a credential-free human summary of the resolved system proxy
+// (e.g. "http://127.0.0.1:7890 · socks5://127.0.0.1:7891", "http://127.0.0.1:7890", or "direct").
+func (s SystemProxy) EffectiveSummary() string {
+	var parts []string
+	if s.HTTP != nil {
+		if label := s.HTTP.SafeLabel(); label != "" {
+			parts = append(parts, label)
+		}
+	}
+	if s.SOCKS5 != nil {
+		if label := s.SOCKS5.SafeLabel(); label != "" {
+			if len(parts) == 0 || parts[0] != label {
+				parts = append(parts, label)
+			}
+		}
+	}
+	if len(parts) == 0 {
+		return "direct"
+	}
+	return strings.Join(parts, " · ")
+}
+
+// ShouldBypass returns true when target should bypass system proxies
+// (loopback addresses or entries matching NO_PROXY / OS exception list).
+func (s SystemProxy) ShouldBypass(target *url.URL) bool {
+	if target == nil {
+		return true
+	}
+	host := strings.TrimSpace(target.Hostname())
+	if host == "" {
+		return true
+	}
+	if isLoopbackHost(host) {
+		return true
+	}
+	if strings.TrimSpace(s.NoProxy) == "" {
+		return false
+	}
+	cfg := httpproxy.Config{
+		HTTPProxy:  "http://127.0.0.1:1",
+		HTTPSProxy: "http://127.0.0.1:1",
+		NoProxy:    s.NoProxy,
+	}
+	u := *target
+	if u.Scheme == "" {
+		u.Scheme = "https"
+	}
+	proxyURL, err := cfg.ProxyFunc()(&u)
+	return err == nil && proxyURL == nil
+}
+
+// ForHTTP picks the best proxy endpoint for an HTTP(S) request URL, respecting loopback and NO_PROXY.
+// Prefers HTTP proxy, falling back to SOCKS5; returns nil when direct should be used.
+func (s SystemProxy) ForHTTP(target *url.URL) *Endpoint {
+	if s.ShouldBypass(target) {
+		return nil
+	}
+	if s.HTTP != nil {
+		return s.HTTP
+	}
+	if s.SOCKS5 != nil {
+		return s.SOCKS5
+	}
+	return nil
+}
+
+// IsConfiguredEndpoint reports whether hostPort matches an active resolved system proxy endpoint.
+func IsConfiguredEndpoint(hostPort string) bool {
+	addr := strings.TrimSpace(hostPort)
+	if addr == "" {
+		return false
+	}
+	sp := ResolveSystemProxy()
+	if sp.HTTP != nil && strings.EqualFold(sp.HTTP.Address(), addr) {
+		return true
+	}
+	if sp.SOCKS5 != nil && strings.EqualFold(sp.SOCKS5.Address(), addr) {
+		return true
+	}
+	return false
+}
+
+// ProxyFunc returns a net/http Transport.Proxy function using ResolveSystemProxy() with loopback bypass.
+func ProxyFunc() func(*http.Request) (*url.URL, error) {
+	return func(req *http.Request) (*url.URL, error) {
+		if req == nil || req.URL == nil {
+			return nil, nil
+		}
+		ep := ResolveSystemProxy().ForHTTP(req.URL)
+		if ep == nil {
+			return nil, nil
+		}
+		return ep.URL(), nil
+	}
+}
+
+// NewTransport clones http.DefaultTransport and attaches the default system proxy resolver.
+// Dial failures against a cached OS proxy endpoint immediately invalidate the OS proxy cache
+// so proxy switches recover without waiting for the 60s TTL.
+func NewTransport() *http.Transport {
+	var tr *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+		tr = dt.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	tr.Proxy = ProxyFunc()
+	baseDial := tr.DialContext
+	if baseDial == nil {
+		d := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+		baseDial = d.DialContext
+	}
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := baseDial(ctx, network, addr)
+		if err != nil && ctx.Err() == nil && isCachedOSProxyEndpoint(addr) {
+			InvalidateCache()
+		}
+		return conn, err
+	}
+	return tr
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
+// ParseEndpoint parses a proxy URL string such as "http://127.0.0.1:7890",
+// "socks5://user:pass@127.0.0.1:7891", "socks5h://127.0.0.1:1080", or "127.0.0.1:8080".
+func ParseEndpoint(raw string) *Endpoint {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	if !strings.Contains(s, "://") {
+		s = "http://" + s
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return nil
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	switch scheme {
+	case "http", "https":
+		// Preserve exact scheme ("http" or "https") so TLS proxies never downgrade to plaintext HTTP.
+	case "socks5", "socks5h":
+		scheme = "socks5"
+	default:
+		return nil
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return nil
+	}
+	portStr := u.Port()
+	var port int
+	if portStr != "" {
+		p, err := strconv.Atoi(portStr)
+		if err != nil || p <= 0 || p > 65535 {
+			return nil
+		}
+		port = p
+	} else {
+		switch scheme {
+		case "http":
+			port = 80
+		case "https":
+			port = 443
+		case "socks5":
+			port = 1080
+		}
+	}
+	ep := &Endpoint{
+		Scheme: scheme,
+		Host:   host,
+		Port:   port,
+	}
+	if u.User != nil {
+		ep.Username = u.User.Username()
+		ep.Password, _ = u.User.Password()
+	}
+	return ep
+}
+
+var (
+	sysProxyMu    sync.Mutex
+	sysProxyCache struct {
+		gen      uint64
+		loadedAt time.Time
+		osProxy  SystemProxy
+	}
+	osProxyTTL = 60 * time.Second
+
+	nowFunc         = time.Now
+	lookupEnvFunc   = os.LookupEnv
+	readOSProxyFunc = readOSProxy
+)
+
+// InvalidateCache clears the cached OS proxy probe and bumps the cache generation so any
+// concurrent probe started before invalidation cannot write back stale proxy settings.
+func InvalidateCache() {
+	sysProxyMu.Lock()
+	defer sysProxyMu.Unlock()
+	sysProxyCache.gen++
+	sysProxyCache.loadedAt = time.Time{}
+	sysProxyCache.osProxy = SystemProxy{}
+}
+
+// ResetCache clears the cached OS proxy probe (alias for InvalidateCache).
+func ResetCache() {
+	InvalidateCache()
+}
+
+func isCachedOSProxyEndpoint(hostPort string) bool {
+	addr := strings.TrimSpace(hostPort)
+	if addr == "" {
+		return false
+	}
+	sysProxyMu.Lock()
+	defer sysProxyMu.Unlock()
+	if sysProxyCache.loadedAt.IsZero() {
+		return false
+	}
+	sp := sysProxyCache.osProxy
+	if sp.HTTP != nil && strings.EqualFold(sp.HTTP.Address(), addr) {
+		return true
+	}
+	if sp.SOCKS5 != nil && strings.EqualFold(sp.SOCKS5.Address(), addr) {
+		return true
+	}
+	return false
+}
+
+// ResolveSystemProxy resolves effective proxy endpoints from environment variables
+// (HTTPS_PROXY / HTTP_PROXY / ALL_PROXY / NO_PROXY) with OS system proxy fallback
+// (macOS scutil --proxy, Windows WinINet registry). Env overrides OS settings when set.
+func ResolveSystemProxy() SystemProxy {
+	envProxy := resolveEnvProxy(lookupEnvFunc)
+	if envProxy.HTTP != nil || envProxy.SOCKS5 != nil {
+		return envProxy
+	}
+
+	osProxy := getCachedOSProxy()
+	osProxy.NoProxy = mergeNoProxy(envProxy.NoProxy, osProxy.NoProxy)
+	return osProxy
+}
+
+func getCachedOSProxy() SystemProxy {
+	now := nowFunc()
+	sysProxyMu.Lock()
+	if !sysProxyCache.loadedAt.IsZero() && now.Sub(sysProxyCache.loadedAt) < osProxyTTL {
+		cached := sysProxyCache.osProxy
+		sysProxyMu.Unlock()
+		return cached
+	}
+	startGen := sysProxyCache.gen
+	reader := readOSProxyFunc
+	sysProxyMu.Unlock()
+
+	fresh := reader()
+
+	sysProxyMu.Lock()
+	if sysProxyCache.gen == startGen {
+		sysProxyCache.osProxy = fresh
+		sysProxyCache.loadedAt = nowFunc()
+	}
+	sysProxyMu.Unlock()
+	return fresh
+}
+
+func resolveEnvProxy(getenv func(string) (string, bool)) SystemProxy {
+	get := func(keys ...string) string {
+		for _, k := range keys {
+			if v, ok := getenv(k); ok && strings.TrimSpace(v) != "" {
+				return strings.TrimSpace(v)
+			}
+		}
+		return ""
+	}
+
+	var out SystemProxy
+	assign := func(raw string) {
+		ep := ParseEndpoint(raw)
+		if ep == nil {
+			return
+		}
+		switch ep.Scheme {
+		case "http", "https":
+			if out.HTTP == nil {
+				out.HTTP = ep
+			}
+		case "socks5":
+			if out.SOCKS5 == nil {
+				out.SOCKS5 = ep
+			}
+		}
+	}
+
+	assign(get("HTTPS_PROXY", "https_proxy"))
+	assign(get("HTTP_PROXY", "http_proxy"))
+	assign(get("ALL_PROXY", "all_proxy"))
+	out.NoProxy = get("NO_PROXY", "no_proxy")
+	return out
+}
+
+func mergeNoProxy(a, b string) string {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	switch {
+	case a == "":
+		return b
+	case b == "":
+		return a
+	default:
+		return a + "," + b
+	}
+}
+
+// ParseScutilProxy parses macOS `scutil --proxy` output into a SystemProxy.
+func ParseScutilProxy(output string) SystemProxy {
+	var (
+		httpEnable, httpsEnable, socksEnable bool
+		httpHost, httpsHost, socksHost       string
+		httpPort, httpsPort, socksPort       int
+		exceptions                           []string
+		inExceptions                         bool
+	)
+
+	for _, rawLine := range strings.Split(output, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		if inExceptions {
+			if line == "}" {
+				inExceptions = false
+				continue
+			}
+			if _, val, ok := strings.Cut(line, ":"); ok {
+				entry := strings.TrimSpace(val)
+				if entry != "" {
+					exceptions = append(exceptions, entry)
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "ExceptionsList") && strings.Contains(line, "{") {
+			inExceptions = true
+			continue
+		}
+		key, val, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		val = strings.TrimSpace(val)
+		switch key {
+		case "HTTPEnable":
+			httpEnable = val == "1"
+		case "HTTPProxy":
+			httpHost = val
+		case "HTTPPort":
+			httpPort, _ = strconv.Atoi(val)
+		case "HTTPSEnable":
+			httpsEnable = val == "1"
+		case "HTTPSProxy":
+			httpsHost = val
+		case "HTTPSPort":
+			httpsPort, _ = strconv.Atoi(val)
+		case "SOCKSEnable":
+			socksEnable = val == "1"
+		case "SOCKSProxy":
+			socksHost = val
+		case "SOCKSPort":
+			socksPort, _ = strconv.Atoi(val)
+		}
+	}
+
+	var out SystemProxy
+	if httpsEnable && httpsHost != "" && httpsPort > 0 && httpsPort <= 65535 {
+		out.HTTP = &Endpoint{Scheme: "http", Host: httpsHost, Port: httpsPort}
+	} else if httpEnable && httpHost != "" && httpPort > 0 && httpPort <= 65535 {
+		out.HTTP = &Endpoint{Scheme: "http", Host: httpHost, Port: httpPort}
+	}
+	if socksEnable && socksHost != "" && socksPort > 0 && socksPort <= 65535 {
+		out.SOCKS5 = &Endpoint{Scheme: "socks5", Host: socksHost, Port: socksPort}
+	}
+	if len(exceptions) > 0 {
+		out.NoProxy = strings.Join(exceptions, ",")
+	}
+	return out
+}
+
+// ParseWindowsProxy parses Windows WinINet registry values (`ProxyServer` and `ProxyOverride`).
+func ParseWindowsProxy(proxyServer, proxyOverride string) SystemProxy {
+	var out SystemProxy
+	raw := strings.TrimSpace(proxyServer)
+	if raw == "" {
+		return out
+	}
+
+	if !strings.Contains(raw, "=") {
+		ep := ParseEndpoint(raw)
+		if ep != nil {
+			switch ep.Scheme {
+			case "socks5":
+				out.SOCKS5 = ep
+			default:
+				out.HTTP = ep
+			}
+		}
+	} else {
+		var httpEP, httpsEP, socksEP *Endpoint
+		for _, entry := range strings.Split(raw, ";") {
+			entry = strings.TrimSpace(entry)
+			if entry == "" {
+				continue
+			}
+			k, v, ok := strings.Cut(entry, "=")
+			if !ok {
+				continue
+			}
+			k = strings.ToLower(strings.TrimSpace(k))
+			v = strings.TrimSpace(v)
+			if v == "" {
+				continue
+			}
+			switch k {
+			case "https":
+				httpsEP = ParseEndpoint(v)
+			case "http":
+				httpEP = ParseEndpoint(v)
+			case "socks", "socks5":
+				if !strings.Contains(v, "://") {
+					v = "socks5://" + v
+				}
+				socksEP = ParseEndpoint(v)
+			}
+		}
+		if httpsEP != nil {
+			out.HTTP = httpsEP
+		} else if httpEP != nil {
+			out.HTTP = httpEP
+		}
+		if socksEP != nil {
+			out.SOCKS5 = socksEP
+		}
+	}
+
+	var bypass []string
+	for _, item := range strings.Split(proxyOverride, ";") {
+		item = strings.TrimSpace(item)
+		if item == "" || strings.EqualFold(item, "<local>") {
+			continue
+		}
+		bypass = append(bypass, item)
+	}
+	if len(bypass) > 0 {
+		out.NoProxy = strings.Join(bypass, ",")
+	}
+	return out
+}
